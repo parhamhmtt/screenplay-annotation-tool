@@ -69,6 +69,17 @@ DEFAULT_SCHEMA = {
 
 
 LINE_TYPES = ("dialogue", "description")   # "description" = scene sound / narration text, nothing to annotate
+ANNOTATION_FIELDS = ("review_flag", "review_comment", "parts")
+
+
+def annotation_metadata(record):
+    return {key: record[key] for key in ANNOTATION_FIELDS if key in record}
+
+
+def dialogue_parts(text):
+    """Offer each nonempty physical line as a scope for multiline subtitles."""
+    ranges = [match.span() for match in re.finditer(r"[^\n]+", text) if match.group().strip()]
+    return ranges if len(ranges) > 1 else []
 
 
 def load_schema(path=None):
@@ -289,6 +300,7 @@ class Project:
                 continue
             if v.get("uid") != uids[i]:
                 stale += 1
+                continue
             self.items[i] = {
                 "uid": uids[i],
                 "tasks": self._upgrade_tasks(v.get("tasks", {})),
@@ -296,6 +308,11 @@ class Project:
                 "last_edited_by": v.get("last_edited_by", ""),
                 "last_edited_at": v.get("last_edited_at", "")
             }
+            metadata = annotation_metadata(v)
+            if "parts" in metadata:
+                metadata["parts"] = [{**p, "annotations": self._upgrade_tasks(p.get("annotations", {}))}
+                                     for p in metadata["parts"]]
+            self.items[i].update(self.validate_metadata(i, metadata))
         if stale:
             self.warnings.append("%d saved annotation(s) did not match the current subtitle file "
                                  "(different file or edited text) - please review them." % stale)
@@ -316,15 +333,21 @@ class Project:
             out[tid] = rows if isinstance(val, list) else (rows[0] if rows else val)
         return out
 
-    def _write(self):
-        data = {"version": 1, "annotator": self.cfg["annotator"], "schema": self.schema["name"],
+    def project_data(self, include_all=False):
+        items = dict(self.items)
+        if include_all:
+            for line in self.lines:
+                items.setdefault(line["id"], {"uid": line["uid"], "tasks": {}, "line_type": "dialogue"})
+        return {"version": 1, "annotator": self.cfg["annotator"], "schema": self.schema["name"],
                 "task_schema": self.schema,
                 "movie": os.path.basename(self.cfg["movie"]), "subs": os.path.basename(self.cfg["subs"]),
                 "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "items": {str(i): v for i, v in sorted(self.items.items())}}
+                "items": {str(i): v for i, v in sorted(items.items())}}
+
+    def _write(self):
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
+            json.dump(self.project_data(), f, ensure_ascii=False, indent=1)
         os.replace(tmp, self.path)
 
     # --- validation + update
@@ -365,7 +388,31 @@ class Project:
                     out[tid] = r
         return out
 
-    def set_annotation(self, line_id, tasks, line_type="dialogue", edited_by=None, write=True):
+    def validate_metadata(self, line_id, metadata):
+        flag = metadata.get("review_flag", False)
+        comment = metadata.get("review_comment", "")
+        parts = metadata.get("parts", [])
+        if type(flag) is not bool or not isinstance(comment, str) or not isinstance(parts, list):
+            raise ValueError("Invalid review flag, comment, or text parts")
+        text = self.lines[line_id - 1]["t1"]
+        clean, seen = [], set()
+        for part in parts:
+            if not isinstance(part, dict):
+                raise ValueError("Each text part must be an object")
+            a, b = part.get("start_char"), part.get("end_char")
+            if type(a) is not int or type(b) is not int or not 0 <= a < b <= len(text):
+                raise ValueError("Text part is outside the dialogue")
+            if not text[a:b].strip() or part.get("text", text[a:b]) != text[a:b] or (a, b) in seen:
+                raise ValueError("Text part must match a unique selection in the dialogue")
+            seen.add((a, b))
+            tasks = self.validate(part.get("annotations", {}))
+            if tasks:
+                clean.append({"start_char": a, "end_char": b, "text": text[a:b], "annotations": tasks})
+        return {key: value for key, value in (
+            ("review_flag", flag), ("review_comment", comment.strip()), ("parts", clean)
+        ) if value}
+
+    def set_annotation(self, line_id, tasks, line_type="dialogue", edited_by=None, write=True, metadata=None):
         with self.lock:
             if not 1 <= line_id <= len(self.lines):
                 raise ValueError("bad line id")
@@ -374,10 +421,12 @@ class Project:
                 raise ValueError("unknown line type: %s" % line_type)
             clean = self.validate(tasks)
             previous = self.items.get(line_id, {})
+            old_metadata = annotation_metadata(previous)
+            clean_metadata = self.validate_metadata(line_id, old_metadata if metadata is None else metadata)
             old_tasks = previous.get("tasks", {})
             old_type = previous.get("line_type", "dialogue")
 
-            if old_tasks != clean or old_type != line_type:
+            if old_tasks != clean or old_type != line_type or old_metadata != clean_metadata:
                 last_edited_by = edited_by or self.cfg["annotator"]
                 last_edited_at = datetime.now(timezone.utc).isoformat(
                     timespec="seconds"
@@ -386,8 +435,9 @@ class Project:
                 last_edited_by = previous.get("last_edited_by", "")
                 last_edited_at = previous.get("last_edited_at", "")
 
-            if clean or last_edited_at or line_type != "dialogue":
+            if clean or clean_metadata or last_edited_at or line_type != "dialogue":
                 self.items[line_id] = {
+                    **clean_metadata,
                     "uid": self.lines[line_id - 1]["uid"],
                     "tasks": clean,
                     "line_type": line_type,
@@ -398,7 +448,14 @@ class Project:
                 self.items.pop(line_id, None)
 
             if write:
-                self._write()
+                try:
+                    self._write()
+                except OSError:
+                    if previous:
+                        self.items[line_id] = previous
+                    else:
+                        self.items.pop(line_id, None)
+                    raise
 
     # --- pre-annotation import (e.g. a first pass made by an AI from the same subtitle file)
     def import_preannotations(self, records, edited_by="AI pre-annotation", overwrite=False):
@@ -407,6 +464,7 @@ class Project:
         annotations or a line type are kept unless overwrite=True. Returns a summary dict."""
         res = {"imported": 0, "skipped_existing": 0, "empty": 0, "unmatched": [], "errors": []}
         with self.lock:
+            before = self.items.copy()
             for rec in records:
                 if not isinstance(rec, dict):
                     res["errors"].append("not an object: %r" % (rec,))
@@ -431,22 +489,31 @@ class Project:
                     res["unmatched"].append(rid if rid is not None else rec.get("start"))
                     continue
                 lid = line["id"]
+                if rec.get("uid") and rec["uid"] != line["uid"]:
+                    res["unmatched"].append(lid)
+                    continue
                 ltype = rec.get("line_type") or "dialogue"
                 tasks = {} if ltype == "description" else (rec.get("annotations") or {})
-                if ltype == "dialogue" and not tasks:
+                metadata = annotation_metadata(rec)
+                if ltype == "dialogue" and not tasks and not metadata:
                     res["empty"] += 1
                     continue
                 prev = self.items.get(lid)
-                if prev and (prev.get("tasks") or prev.get("line_type") == "description") and not overwrite:
+                if prev and (prev.get("tasks") or annotation_metadata(prev) or prev.get("line_type") == "description") and not overwrite:
                     res["skipped_existing"] += 1
                     continue
                 try:
-                    self.set_annotation(lid, tasks, ltype, edited_by=edited_by, write=False)
+                    self.set_annotation(lid, tasks, ltype, edited_by=rec.get("annotator") or edited_by,
+                                        write=False, metadata=metadata)
                     res["imported"] += 1
                 except ValueError as e:
                     res["errors"].append("line %d: %s" % (lid, e))
             if res["imported"]:
-                self._write()
+                try:
+                    self._write()
+                except OSError:
+                    self.items = before
+                    raise
         return res
 
     # --- export
@@ -465,23 +532,26 @@ class Project:
             rec["line_type"] = it.get("line_type", "dialogue") if it else "dialogue"
             # description lines need no annotation, so any old task values are not exported
             rec["annotations"] = it["tasks"] if it and rec["line_type"] == "dialogue" else {}
+            rec.update(annotation_metadata(it or {}))
             yield rec
 
     def export(self, fmt, include_all=False):
+        if fmt == "json":
+            return json.dumps(self.project_data(include_all), ensure_ascii=False, indent=1), "application/json"
         recs = list(self.records(include_all))
         if fmt == "jsonl":
             return "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", "application/x-ndjson"
-        if fmt == "json":
-            return json.dumps(recs, ensure_ascii=False, indent=1), "application/json"
         if fmt == "csv":
             buf = io.StringIO()
             base = ["id", "start", "end", "text_" + self.cfg["lang1"]] + \
-                   (["text_" + self.cfg["lang2"]] if self.cfg["subs2"] else []) + ["annotator", "line_type"]
+                   (["text_" + self.cfg["lang2"]] if self.cfg["subs2"] else []) + ["annotator", "line_type",
+                   "review_flag", "review_comment", "parts"]
             cols = base + [x for t in self.schema["tasks"] for x in (t["id"] + "_label", t["id"] + "_rationale")]
             w = csv.DictWriter(buf, cols, extrasaction="ignore")
             w.writeheader()
             for r in recs:
                 row = {k: r.get(k, "") for k in base}
+                row["parts"] = json.dumps(r.get("parts", []), ensure_ascii=False)
                 for t in self.schema["tasks"]:
                     v = r["annotations"].get(t["id"])
                     if v is None:
@@ -526,15 +596,21 @@ def is_description(project, line_id):
 
 def line_state(project, line_id):
     """(annotated?, incomplete?) for a line. A description line counts as done."""
+    item = project.items.get(line_id, {})
+    flagged = item.get("review_flag", False)
     if is_description(project, line_id):
-        return True, False
+        return True, flagged
     tasks = (project.items.get(line_id) or {}).get("tasks", {})
     any_, inc = False, False
     for t in project.schema["tasks"]:
         s = entry_state(t, tasks.get(t["id"]))
         any_ |= s != "empty"
         inc |= s == "incomplete"
-    return any_, inc
+    for part in item.get("parts", []):
+        any_ = True
+        inc |= any(entry_state(t, part["annotations"].get(t["id"])) == "incomplete"
+                   for t in project.schema["tasks"])
+    return any_ or flagged, inc or flagged
 
 
 def parse_preannotation_text(text):
@@ -550,6 +626,18 @@ def parse_preannotation_text(text):
             if ln:
                 data.append(json.loads(ln))        # raises ValueError with a useful position
     if isinstance(data, dict):
+        if ("id" in data or "start" in data) and "annotations" in data:
+            return [data]
+        if isinstance(data.get("items"), dict):
+            records = []
+            for key, item in data["items"].items():
+                if not isinstance(item, dict):
+                    raise ValueError("Saved project items must be objects")
+                records.append({"id": int(key), "uid": item.get("uid"),
+                                "annotations": item.get("tasks", {}), **annotation_metadata(item),
+                                "line_type": item.get("line_type", "dialogue"),
+                                "annotator": item.get("last_edited_by") or data.get("annotator")})
+            return records
         for k in ("lines", "annotations", "items", "records"):
             if isinstance(data.get(k), list):
                 return data[k]

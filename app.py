@@ -12,6 +12,7 @@ import bisect
 import html as _html
 import json
 import os
+import re
 import sys
 from datetime import datetime
 
@@ -533,6 +534,7 @@ class MainWindow(QMainWindow):
         apply_theme()
         self.P = None
         self.cur = -1
+        self.scope = None
         self.active = 0
         self.dirty = False
         self.loading = False
@@ -595,11 +597,11 @@ class MainWindow(QMainWindow):
         vl.addWidget(self.caption)
         vl.addStretch(1)
 
-        self.curlabel = QLabel()
-        self.curlabel.setTextFormat(Qt.TextFormat.RichText)
-        self.curlabel.setWordWrap(True)
+        self.curlabel = QPlainTextEdit()
+        self.curlabel.setReadOnly(True)
+        self.curlabel.setMinimumHeight(85)
         self.curlabel.setStyleSheet("font-size:15px;")
-        self.curlabel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        auto_dir(self.curlabel)
         self.curhead = QLabel()
         b_prev, b_play, b_next = QPushButton("Previous"), QPushButton("Play line"), QPushButton("Next")
         self.line_play = b_play
@@ -616,18 +618,33 @@ class MainWindow(QMainWindow):
         cl = QVBoxLayout(cur)
         cl.addLayout(head)
         cl.addWidget(self.curlabel)
+        self.label_selection = QPushButton("Label selected text")
+        self.label_selection.setFocusPolicy(NOFOCUS)
+        self.label_selection.setEnabled(False)
+        self.label_selection.clicked.connect(self.select_text_scope)
+        self.curlabel.selectionChanged.connect(self.update_selection_button)
+        cl.addWidget(self.label_selection, alignment=Qt.AlignmentFlag.AlignLeft)
 
         # Keep media, selected dialogue, and the line queue together.
         left = QWidget()
-        ml = QVBoxLayout(left)
-        ml.setContentsMargins(0, 0, 6, 0)
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 6, 0)
+        self.media_split = QSplitter(Qt.Orientation.Vertical)
+        self.media_split.setChildrenCollapsible(False)
+        left_layout.addWidget(self.media_split, 1)
+        queue = QWidget()
+        ml = QVBoxLayout(queue)
+        ml.setContentsMargins(0, 0, 0, 0)
         ml.setSpacing(8)
         title = QLabel("Dialogue & context")
         title.setObjectName("sectionTitle")
-        ml.addWidget(title)
-        vbox.setMaximumHeight(240)
-        ml.addWidget(vbox)
-        ml.addWidget(cur)
+        left_layout.insertWidget(0, title)
+        self.media_split.addWidget(vbox)
+        self.media_split.addWidget(cur)
+        self.media_split.addWidget(queue)
+        self.media_split.setStretchFactor(0, 3)
+        self.media_split.setStretchFactor(1, 2)
+        self.media_split.setStretchFactor(2, 3)
         self.context = QLabel()
         self.context.setObjectName("muted")
         self.context.setWordWrap(True)
@@ -636,14 +653,15 @@ class MainWindow(QMainWindow):
 
         # right: filters + list
         self.f_q = QLineEdit()
-        self.f_q.setPlaceholderText("Search text / rationale / character…")
+        self.f_q.setPlaceholderText("Search text, notes, or dialogue # (e.g. #20)")
         self.f_q.setClearButtonEnabled(True)
         self.f_status = QComboBox()
-        for lab, key in (("All lines", "all"), ("Annotated", "annotated"), ("Unannotated", "unannotated"), ("Incomplete", "incomplete"), ("Description", "description")):
+        for lab, key in (("All lines", "all"), ("Annotated", "annotated"), ("Unannotated", "unannotated"), ("Incomplete", "incomplete"), ("Description", "description"), ("Flagged", "flagged")):
             self.f_status.addItem(lab, key)
         self.f_task = QComboBox()
         self.f_label = QComboBox()
         self.f_q.textChanged.connect(self.apply_filters)
+        self.f_q.returnPressed.connect(self.open_search_result)
         self.f_status.currentIndexChanged.connect(self.apply_filters)
         self.f_task.currentIndexChanged.connect(self.on_task_filter)
         self.f_label.currentIndexChanged.connect(self.apply_filters)
@@ -688,11 +706,20 @@ class MainWindow(QMainWindow):
         type_row.addWidget(QLabel("Line type"))
         self.line_type = QComboBox()
         self.line_type.addItem("Dialogue", "dialogue")
-        self.line_type.addItem("Description (scene sound / narration - nothing to annotate)", "description")
+        self.line_type.addItem("Description", "description")
         self.line_type.setFocusPolicy(NOFOCUS)
         self.line_type.currentIndexChanged.connect(self.on_line_type)
         type_row.addWidget(self.line_type, 1)
+        self.flag_button = QPushButton("Flag for review…")
+        self.flag_button.setEnabled(False)
+        self.flag_button.clicked.connect(self.edit_review_flag)
+        type_row.addWidget(self.flag_button)
         rl.addLayout(type_row)
+        self.scope_picker = QComboBox()
+        self.scope_picker.setAccessibleName("Annotation scope")
+        self.scope_picker.currentIndexChanged.connect(self.switch_scope)
+        self.scope_picker.hide()
+        rl.addWidget(self.scope_picker)
         self.task_list = QListWidget()
         self.task_list.setMaximumHeight(136)
         self.task_list.setMinimumHeight(90)
@@ -746,6 +773,7 @@ class MainWindow(QMainWindow):
         a.setShortcut(QKeySequence.StandardKey.Open)
         a.triggered.connect(self.open_dialog)
         fm.addAction("Import pre-annotations (JSON)…").triggered.connect(self.import_pre)
+        fm.addAction("Compare two annotation files…").triggered.connect(self.compare_annotations)
         fm.addSeparator()
         self.act_all = QAction("Include unannotated lines in export", self, checkable=True)
         fm.addAction(self.act_all)
@@ -943,6 +971,8 @@ class MainWindow(QMainWindow):
         self.ctrl_w.setVisible(has_v)
         self.line_play.setEnabled(has_v)
         self.caption.setVisible(has_v)
+        self.media_split.widget(0).setMaximumHeight(16777215 if has_v else 60)
+        self.media_split.setSizes([300 if has_v else 55, 180, 260])
         self.act_follow.setEnabled(has_v)
         if has_v:
             self.vmsg.setText("")
@@ -983,6 +1013,12 @@ class MainWindow(QMainWindow):
 
     def refresh_row(self, i):
         txt, tip, color, inc = self.chips(i)
+        annotation = self.P.items.get(self.P.lines[i]["id"], {})
+        if annotation.get("parts"):
+            txt = "%d parts · %s" % (len(annotation["parts"]), txt)
+        if annotation.get("review_flag"):
+            txt = "Flagged · " + txt
+            tip = "Review: " + annotation.get("review_comment", "") + "\n" + tip
         it = self.rows[i]
         it.setText(4, txt)
         it.setToolTip(4, tip)
@@ -1006,27 +1042,29 @@ class MainWindow(QMainWindow):
 
     def matches(self, i):
         P, L = self.P, self.P.lines[i]
-        tasks = P.items.get(L["id"], {}).get("tasks", {})
+        item = P.items.get(L["id"], {})
+        tasks = item.get("tasks", {})
+        task_sets = [tasks, *(part["annotations"] for part in item.get("parts", []))]
 
         any_, inc = core.line_state(P, L["id"])
         st = self.f_status.currentData()
         desc = core.is_description(P, L["id"])
 
-        if st == "description":
-            return desc
+        if (st == "description" and not desc) or (st == "flagged" and not item.get("review_flag")):
+            return False
 
         all_complete = desc or all(
             core.entry_state(t, tasks.get(t["id"])) == "ok"
             for t in P.schema["tasks"]
         )
 
-        if st == "annotated" and not all_complete:
+        if st == "annotated" and (not all_complete or inc):
             return False
 
         if st == "unannotated" and any_:
             return False
 
-        if st == "incomplete" and (not any_ or all_complete):
+        if st == "incomplete" and (not any_ or (all_complete and not inc)):
             return False
 
         tid, lb = self.f_task.currentData(), self.f_label.currentData()
@@ -1036,13 +1074,12 @@ class MainWindow(QMainWindow):
 
         if tid:
             t = next(x for x in P.schema["tasks"] if x["id"] == tid)
-            e = tasks.get(tid)
-
-            if core.entry_state(t, e) == "empty":
+            entries = [values[tid] for values in task_sets if core.entry_state(t, values.get(tid)) != "empty"]
+            if not entries:
                 return False
 
             if lb:
-                rows = e if t["per_character"] else [e]
+                rows = [row for e in entries for row in (e if t["per_character"] else [e])]
                 if not any(
                         (lb in r["label"])
                         if isinstance(r["label"], list)
@@ -1052,11 +1089,14 @@ class MainWindow(QMainWindow):
                     return False
 
         q = self.f_q.text().strip().lower()
+        cue_id = re.fullmatch(r"#?\s*(\d+)", q)
+        if cue_id:
+            return L["id"] == int(cue_id.group(1))
 
         if q:
-            hay = (L["t1"] + " " + L["t2"]).lower()
+            hay = (L["t1"] + " " + L["t2"] + " " + item.get("review_comment", "")).lower()
 
-            for e in tasks.values():
+            for e in (entry for values in task_sets for entry in values.values()):
                 for r in (e if isinstance(e, list) else [e]):
                     hay += " " + r["rationale"].lower() + " " + r.get("character", "").lower()
 
@@ -1076,9 +1116,11 @@ class MainWindow(QMainWindow):
     def rebuild_chars(self):
         names = set()
         for it in self.P.items.values():
-            for e in it["tasks"].values():
-                if isinstance(e, list):
-                    names.update(r["character"] for r in e if r.get("character"))
+            task_sets = [it["tasks"], *(part["annotations"] for part in it.get("parts", []))]
+            for tasks in task_sets:
+                for entry in tasks.values():
+                    if isinstance(entry, list):
+                        names.update(row["character"] for row in entry if row.get("character"))
         self.char_model.setStringList(sorted(names))
 
     def update_stats(self):
@@ -1110,11 +1152,23 @@ class MainWindow(QMainWindow):
     def render_cur(self):
         if not self.P or self.cur < 0:
             self.curhead.setText("")
-            self.curlabel.setText("")
+            self.curlabel.clear()
             return
         L = self.P.lines[self.cur]
         self.curhead.setText("<b>#%d</b> &nbsp; %s → %s" % (L["id"], fmt(L["start"]), fmt(L["end"])))
-        self.curlabel.setText(self.texts_html(L))
+        self.curlabel.setPlainText(L["t2"] if self.view == "b" else
+                                   "\n\n".join(t for t in (L["t1"], L["t2"] if self.view == "both" else "") if t))
+        cursor = self.curlabel.textCursor()
+        block = self.curlabel.document().firstBlock()
+        while block.isValid():
+            cursor.setPosition(block.position())
+            style = cursor.blockFormat()
+            rtl = is_rtl(block.text())
+            style.setLayoutDirection(Qt.LayoutDirection.RightToLeft if rtl else Qt.LayoutDirection.LeftToRight)
+            style.setAlignment(Qt.AlignmentFlag.AlignRight if rtl else Qt.AlignmentFlag.AlignLeft)
+            cursor.setBlockFormat(style)
+            block = block.next()
+        self.update_selection_button()
         self.annotation_title.setText("Annotate line %d of %d" % (L["id"], len(self.P.lines)))
         context = []
         for idx, label in ((self.cur - 1, "Before"), (self.cur + 1, "After")):
@@ -1141,10 +1195,17 @@ class MainWindow(QMainWindow):
         n = len(self.P.lines)
         for offset in range(1, n + 1):
             i = (self.cur + offset) % n
-            tasks = self.P.items.get(self.P.lines[i]["id"], {}).get("tasks", {})
-            if (not self.rows[i].isHidden() and not core.is_description(self.P, self.P.lines[i]["id"])
-                    and core.entry_state(task, tasks.get(task["id"])) != "ok"):
-                return self.select_line(i, seek=True)
+            lid = self.P.lines[i]["id"]
+            item = self.P.items.get(lid, {})
+            pending_part = next((p for p in item.get("parts", []) if
+                                 core.entry_state(task, p["annotations"].get(task["id"])) == "incomplete"), None)
+            pending_whole = core.entry_state(task, item.get("tasks", {}).get(task["id"])) != "ok"
+            if not self.rows[i].isHidden() and (item.get("review_flag") or
+                    (not core.is_description(self.P, lid) and (pending_whole or pending_part))):
+                self.select_line(i, seek=True)
+                if pending_part and not pending_whole and not item.get("review_flag"):
+                    self.set_scope((pending_part["start_char"], pending_part["end_char"]))
+                return
         self.statusBar().showMessage("This task is complete for all visible lines.", 6000)
 
     def move(self, d):
@@ -1170,6 +1231,7 @@ class MainWindow(QMainWindow):
                 self.sync = False
             return
         self.cur = i
+        self.scope = None
         if not from_tree:
             self.sync = True
             self.tree.setCurrentItem(self.rows[i])
@@ -1184,6 +1246,8 @@ class MainWindow(QMainWindow):
             card.load(tasks.get(card.task["id"]))
         self.line_type.setCurrentIndex(1 if core.is_description(self.P, self.P.lines[i]["id"]) else 0)
         self.loading = False
+        self.rebuild_scopes()
+        self.update_flag_button()
         self.update_card_styles()
         self.update_last_edited_label()
     def update_last_edited_label(self):
@@ -1215,6 +1279,119 @@ class MainWindow(QMainWindow):
 
         self.last_edited_label.setText(text)
 
+    def open_search_result(self):
+        for index, row in enumerate(self.rows):
+            if not row.isHidden():
+                self.select_line(index, seek=True)
+                break
+
+    def selected_offsets(self):
+        if not self.P or self.cur < 0 or self.view == "b" or self.line_type.currentData() != "dialogue":
+            return None
+        text = self.P.lines[self.cur]["t1"]
+        cursor = self.curlabel.textCursor()
+        encoded = text.encode("utf-16-le")
+        start, end = cursor.selectionStart() * 2, cursor.selectionEnd() * 2
+        if start == end or end > len(encoded):
+            return None
+        a = len(encoded[:start].decode("utf-16-le", errors="ignore"))
+        b = len(encoded[:end].decode("utf-16-le", errors="ignore"))
+        return (a, b) if text[a:b].strip() and (a, b) != (0, len(text)) else None
+
+    def update_selection_button(self):
+        self.label_selection.setEnabled(self.selected_offsets() is not None)
+
+    def select_text_scope(self):
+        bounds = self.selected_offsets()
+        if bounds:
+            self.set_scope(bounds)
+
+    def rebuild_scopes(self):
+        line = self.P.lines[self.cur]
+        item = self.P.items.get(line["id"], {})
+        ranges = core.dialogue_parts(line["t1"])
+        saved = {(p["start_char"], p["end_char"]) for p in item.get("parts", [])}
+        extra = saved - set(ranges)
+        if self.scope and self.scope not in ranges:
+            extra.add(self.scope)
+        self.scope_picker.blockSignals(True)
+        self.scope_picker.clear()
+        self.scope_picker.addItem("Whole dialogue", None)
+        for index, bounds in enumerate(ranges, 1):
+            label = "Line %d · %s" % (index, line["t1"][slice(*bounds)].strip()[:45])
+            self.scope_picker.addItem(label, bounds)
+        for bounds in sorted(extra):
+            label = "Selection · " + line["t1"][slice(*bounds)].replace("\n", " ").strip()[:45]
+            self.scope_picker.addItem(label, bounds)
+        index = next(i for i in range(self.scope_picker.count()) if self.scope_picker.itemData(i) == self.scope)
+        self.scope_picker.setCurrentIndex(index)
+        self.scope_picker.blockSignals(False)
+        self.scope_picker.setVisible(self.scope_picker.count() > 1)
+        self.scope_picker.setEnabled(self.line_type.currentData() == "dialogue")
+        self.update_selection_button()
+
+    def switch_scope(self, *_):
+        self.set_scope(self.scope_picker.currentData())
+
+    def set_scope(self, bounds):
+        self.save_now()
+        if self.dirty:
+            self.rebuild_scopes()
+            return
+        self.scope = bounds
+        self.rebuild_scopes()
+        item = self.P.items.get(self.P.lines[self.cur]["id"], {})
+        tasks = item.get("tasks", {})
+        if bounds:
+            tasks = next((p["annotations"] for p in item.get("parts", [])
+                          if (p["start_char"], p["end_char"]) == bounds), {})
+        self.loading = True
+        for card in self.cards:
+            card.load(tasks.get(card.task["id"]))
+        self.loading = False
+        self.update_card_styles()
+
+    def update_flag_button(self):
+        item = self.P.items.get(self.P.lines[self.cur]["id"], {})
+        self.flag_button.setEnabled(True)
+        self.flag_button.setText("Flagged · edit note…" if item.get("review_flag") else "Flag for review…")
+        self.flag_button.setToolTip(item.get("review_comment", ""))
+
+    def edit_review_flag(self):
+        self.save_now()
+        if not self.P or self.cur < 0 or self.dirty:
+            return
+        lid = self.P.lines[self.cur]["id"]
+        item = self.P.items.get(lid, {})
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Review flag · #%d" % lid)
+        layout = QVBoxLayout(dialog)
+        flag = QCheckBox("Needs review")
+        flag.setChecked(True)
+        note = QPlainTextEdit(item.get("review_comment", ""))
+        note.setPlaceholderText("What should be checked?")
+        auto_dir(note)
+        layout.addWidget(flag)
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        note.setFocus()
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        metadata = {**core.annotation_metadata(item), "review_flag": flag.isChecked(),
+                    "review_comment": note.toPlainText()}
+        try:
+            self.P.set_annotation(lid, item.get("tasks", {}), item.get("line_type", "dialogue"), metadata=metadata)
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Could not save review flag", str(error))
+            return
+        self.update_flag_button()
+        self.refresh_row(self.cur)
+        self.update_stats()
+        self.apply_filters()
+
     def set_active(self, k):
         if 0 <= k < len(self.cards):
             self.active = k
@@ -1243,7 +1420,8 @@ class MainWindow(QMainWindow):
             complete = len(self.cards)
             self.task_progress.setText("Description line - complete, no tasks to fill in")
         else:
-            self.task_progress.setText("%d of %d tasks complete on this line" % (complete, len(self.cards)))
+            scope = self.scope_picker.currentText() if self.scope else "Whole dialogue"
+            self.task_progress.setText("%d of %d tasks complete · %s" % (complete, len(self.cards), scope[:55]))
         self.progress.setRange(0, max(1, len(self.cards)))
         self.progress.setValue(complete)
         if self.P and self.cards:
@@ -1267,9 +1445,11 @@ class MainWindow(QMainWindow):
         self.saved.setText("● editing…")
         self.update_card_styles()
         self.save_timer.start()
+        self.scope_picker.setEnabled(self.line_type.currentData() == "dialogue")
+        self.update_selection_button()
 
     def on_card_changed(self, card):
-        if self.loading:
+        if self.loading or not self.P or self.cur < 0:
             return
         self.set_active(card.idx)
         self.dirty = True
@@ -1283,8 +1463,16 @@ class MainWindow(QMainWindow):
         self.dirty = False
         L = self.P.lines[self.cur]
         try:
-            self.P.set_annotation(L["id"], {c.task["id"]: c.collect() for c in self.cards},
-                                  self.line_type.currentData())
+            tasks = {c.task["id"]: c.collect() for c in self.cards}
+            item = self.P.items.get(L["id"], {})
+            metadata = core.annotation_metadata(item)
+            if self.scope:
+                start, end = self.scope
+                parts = [p for p in metadata.get("parts", []) if (p["start_char"], p["end_char"]) != self.scope]
+                parts.append({"start_char": start, "end_char": end, "annotations": tasks})
+                metadata["parts"] = parts
+                tasks = item.get("tasks", {})
+            self.P.set_annotation(L["id"], tasks, self.line_type.currentData(), metadata=metadata)
             self.update_last_edited_label()
         except (ValueError, OSError) as e:
             self.dirty = True
@@ -1367,7 +1555,11 @@ class MainWindow(QMainWindow):
             except (OSError, ValueError) as e:
                 total["errors"].append("%s: %s" % (os.path.basename(path), e))
                 continue
-            r = self.P.import_preannotations(records)
+            try:
+                r = self.P.import_preannotations(records)
+            except (OSError, ValueError) as error:
+                total["errors"].append("%s: %s" % (os.path.basename(path), error))
+                continue
             for k in ("imported", "skipped_existing", "empty"):
                 total[k] += r[k]
             total["unmatched"] += r["unmatched"]
@@ -1391,10 +1583,16 @@ class MainWindow(QMainWindow):
         (QMessageBox.warning if total["errors"] or total["unmatched"] else QMessageBox.information)(
             self, "Import pre-annotations", msg)
 
+    def compare_annotations(self):
+        from comparison import ComparisonDialog
+        ComparisonDialog(self).exec()
+
     def export(self, fmt_):
         if not self.P:
             return
         self.save_now()
+        if self.dirty:
+            return
         base = os.path.splitext(os.path.basename(self.P.cfg["movie"] or self.P.cfg["subs"]))[0]
         default = os.path.join(os.path.dirname(self.P.path), "%s.%s.%s" % (base, self.P.cfg["annotator"], fmt_))
         path, _ = QFileDialog.getSaveFileName(self, "Export", default, "*.%s" % fmt_)

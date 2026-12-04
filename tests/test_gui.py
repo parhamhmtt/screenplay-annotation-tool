@@ -1,5 +1,6 @@
 """GUI smoke test (offscreen): python -I -m unittest tests.test_gui  (needs PySide6)"""
 import json, os, sys, tempfile, unittest
+from pathlib import Path
 from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -56,7 +57,7 @@ class Gui(unittest.TestCase):
         self.qa.processEvents()
         QTest.keyClicks(editor.rat, "rn1 t panic")
         self.assertEqual(editor.rat.toPlainText(), "rn1 t panic")
-        self.assertEqual(editor.get()["label"], "")
+        self.assertEqual(editor.get()["label"], [])
         self.assertEqual(w.active, 1)
 
     def test_template_form_roundtrip_multi_labels(self):
@@ -91,6 +92,91 @@ class Gui(unittest.TestCase):
             self.assertTrue(w.dirty)
             self.assertIn("Save failed", w.saved.text())
 
+    def test_multiline_scopes_and_unicode_selection_persist_independently(self):
+        from PySide6.QtGui import QTextCursor
+        with tempfile.TemporaryDirectory() as tmp:
+            srt = Path(tmp) / "multi.srt"
+            srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nسلام 😀 دنیا\nSecond line\n", encoding="utf-8")
+            w = APP.MainWindow()
+            cfg = {"subs": str(srt), "outdir": tmp}
+            w.set_project(core.Project(cfg))
+            self.assertEqual(w.scope_picker.count(), 3)
+            task = "dialogue_sentiment"
+            ed = w.cards[1].editor
+            ed.btns[0].click()
+            ed.rat.setPlainText("Whole")
+            w.scope_picker.setCurrentIndex(2)
+            ed.btns[1].click()
+            ed.rat.setPlainText("Second")
+            prefix = len("سلام 😀 ".encode("utf-16-le")) // 2
+            cursor = w.curlabel.textCursor()
+            cursor.setPosition(prefix)
+            cursor.setPosition(prefix + 4, QTextCursor.MoveMode.KeepAnchor)
+            w.curlabel.setTextCursor(cursor)
+            self.assertTrue(w.label_selection.isEnabled())
+            w.label_selection.click()
+            ed.btns[2].click()
+            ed.rat.setPlainText("Selection")
+            w.save_now()
+            item = core.Project(cfg).items[1]
+            self.assertEqual(item["tasks"][task]["rationale"], "Whole")
+            self.assertEqual({p["text"]: p["annotations"][task]["rationale"] for p in item["parts"]},
+                             {"Second line": "Second", "دنیا": "Selection"})
+            w.close()
+
+    def test_flag_dialog_number_search_and_next_pending_description(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QCheckBox, QDialog, QPlainTextEdit
+        w = self.make_window()
+        w.select_line(1)
+        w.line_type.setCurrentIndex(1)
+        def finish_flag():
+            dialog = QApplication.activeModalWidget()
+            dialog.findChild(QPlainTextEdit).setPlainText("Check timing")
+            dialog.accept()
+        QTimer.singleShot(0, finish_flag)
+        w.flag_button.click()
+        self.assertTrue(w.P.items[2]["review_flag"])
+        self.assertEqual(core.Project(w.P.cfg).items[2]["review_comment"], "Check timing")
+        w.f_q.setText("#۲")
+        w.f_q.returnPressed.emit()
+        self.assertEqual(w.cur, 1)
+        self.assertEqual(sum(not row.isHidden() for row in w.rows), 1)
+        w.f_q.clear()
+        w.f_status.setCurrentIndex(w.f_status.findData("flagged"))
+        w.select_line(0)
+        w.next_todo()
+        self.assertEqual(w.cur, 1)
+        def clear_flag():
+            dialog = QApplication.activeModalWidget()
+            dialog.findChild(QCheckBox).setChecked(False)
+            dialog.accept()
+        QTimer.singleShot(0, clear_flag)
+        w.flag_button.click()
+        self.assertFalse(w.P.items[2].get("review_flag"))
+        self.assertTrue(w.rows[1].isHidden())
+
+    def test_compare_native_export_with_legacy_list_in_the_dialog(self):
+        from comparison import ComparisonDialog, read_annotations
+        w = self.make_window()
+        root = Path(w.P.cfg["outdir"])
+        w.P.set_annotation(1, {"dialogue_sentiment": {"label": "Negative", "rationale": "First"}})
+        first, second = root / "a.json", root / "b.json"
+        first.write_text(w.P.export("json")[0], encoding="utf-8")
+        records = list(w.P.records())
+        records[0]["annotations"] = {"dialogue_sentiment": {"label": "Positive", "rationale": "Second"}}
+        records.append({"id": 2, "annotations": {"dialogue_sentiment": {"label": "Neutral"}}})
+        second.write_text(json.dumps(records), encoding="utf-8")
+        dialog = ComparisonDialog(w)
+        dialog.files = [read_annotations(first), read_annotations(second)]
+        dialog.refresh()
+        self.assertEqual([row[1] for row in dialog.rows], ["Different", "Only in B"])
+        self.assertIn("Negative", dialog.panels[0].toPlainText())
+        self.assertIn("Positive", dialog.panels[1].toPlainText())
+        dialog.lines.setCurrentRow(1)
+        self.assertIn("No record", dialog.panels[0].toPlainText())
+        dialog.close()
+
     def test_label_edit_reload(self):
         qa = QApplication.instance() or QApplication([])
         out = tempfile.mkdtemp()
@@ -107,7 +193,7 @@ class Gui(unittest.TestCase):
         w.select_line(2)                                       # flushes save of line 1
         data = json.load(open(w.P.path, encoding="utf-8"))
         t = data["items"]["1"]["tasks"]
-        self.assertEqual(t["dialogue_sentiment"], {"label": "Negative", "rationale": "panic"})
+        self.assertEqual(t["dialogue_sentiment"], {"label": ["Negative"], "rationale": "panic"})
         self.assertEqual(t["character_sentiment"][0]["character"], "Nader")
         self.assertIn("DS·Negative", w.rows[0].text(4))
         # incomplete: label without rationale
@@ -116,15 +202,16 @@ class Gui(unittest.TestCase):
         w.select_line(0)
         self.assertIn("⚠", w.rows[2].text(4))
         # edit existing: reopen line 0, change label, clear rationale
+        w.cards[1].editor.btns[1].click()                       # clear the previous choice in the multi-label task
         w.cards[1].editor.btns[2].click()
         w.select_line(1)
-        self.assertEqual(w.P.items[1]["tasks"]["dialogue_sentiment"]["label"], "Neutral")
+        self.assertEqual(w.P.items[1]["tasks"]["dialogue_sentiment"]["label"], ["Neutral"])
         # filters
         w.f_status.setCurrentIndex(3)
-        self.assertEqual([not it.isHidden() for it in w.rows], [False, False, True, False, False])
+        self.assertEqual([not it.isHidden() for it in w.rows], [True, False, True, False, False])
         # reload from disk into a fresh window
         w2 = APP.MainWindow(); w2.set_project(core.Project(cfg)); w2.select_line(0)
-        self.assertEqual(w2.cards[1].editor.get()["label"], "Neutral")
+        self.assertEqual(w2.cards[1].editor.get()["label"], ["Neutral"])
         self.assertEqual(w2.cards[0].rows[0].get()["character"], "Nader")
 
 if __name__ == "__main__":
