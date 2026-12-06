@@ -113,8 +113,8 @@ class Gui(unittest.TestCase):
             cursor.setPosition(prefix)
             cursor.setPosition(prefix + 4, QTextCursor.MoveMode.KeepAnchor)
             w.curlabel.setTextCursor(cursor)
-            self.assertTrue(w.label_selection.isEnabled())
-            w.label_selection.click()
+            self.assertIsNotNone(w.selected_offsets())
+            w.select_text_scope()
             ed.btns[2].click()
             ed.rat.setPlainText("Selection")
             w.save_now()
@@ -173,8 +173,52 @@ class Gui(unittest.TestCase):
         self.assertEqual([row[1] for row in dialog.rows], ["Different", "Only in B"])
         self.assertIn("Negative", dialog.panels[0].toPlainText())
         self.assertIn("Positive", dialog.panels[1].toPlainText())
+        self.assertEqual(dialog.tasks.count(), 4)
+        with self.assertRaisesRegex(ValueError, "Dialogue Sentiment"):
+            dialog.final_data()
+        dialog.use_task[1].click()
+        dialog.flag_buttons[0].setChecked(True)
+        final = dialog.final_data()["records"]
+        self.assertEqual(final[0]["annotations"]["dialogue_sentiment"]["label"], "Positive")
+        self.assertTrue(final[0]["review_flag"])
+        self.assertIn("A · Dialogue Sentiment", final[0]["review_comment"])
         dialog.lines.setCurrentRow(1)
         self.assertIn("No record", dialog.panels[0].toPlainText())
+        dialog.only_flagged.setChecked(True)
+        self.assertEqual([row[0] for row in dialog.rows], [1])
+        dialog.close()
+
+    def test_final_review_combines_choices_and_reopens_as_native_project(self):
+        from comparison import ComparisonDialog, read_annotations
+        w = self.make_window()
+        root = Path(w.P.cfg["outdir"])
+        tasks = {"dialogue_sentiment": {"label": "Negative", "rationale": "A"},
+                 "pragmatic_intent": {"label": "Taarof", "rationale": "A"}}
+        w.P.set_annotation(1, tasks)
+        first = root / "source-a.json"
+        first.write_text(w.P.export("json")[0], encoding="utf-8")
+        changed = {"dialogue_sentiment": {"label": "Positive", "rationale": "B"},
+                   "pragmatic_intent": {"label": "Genuine/Direct", "rationale": "B"}}
+        w.P.set_annotation(1, changed)
+        second = root / "source-b.json"
+        second.write_text(w.P.export("json")[0], encoding="utf-8")
+        dialog = ComparisonDialog(w)
+        dialog.files = [read_annotations(first, dialog.headers[0]), read_annotations(second, dialog.headers[1])]
+        dialog.refresh()
+        dialog.use_task[1].click()
+        dialog.tasks.setCurrentIndex(dialog.task_ids.index("pragmatic_intent"))
+        dialog.use_task[0].click()
+        dialog.flag_buttons[1].setChecked(True)
+        outdir = root / "final"
+        outdir.mkdir()
+        destination = outdir / Path(w.P.path).name
+        with patch.object(APP.QFileDialog, "getSaveFileName", return_value=(str(destination), "")):
+            dialog.export_button.click()
+        final = core.Project({**w.P.cfg, "outdir": str(outdir)}).items[1]
+        self.assertEqual(final["tasks"]["dialogue_sentiment"]["label"], ["Positive"])
+        self.assertEqual(final["tasks"]["pragmatic_intent"]["label"], ["Taarof"])
+        self.assertTrue(final["review_flag"])
+        self.assertIn("B · Pragmatic Intent", final["review_comment"])
         dialog.close()
 
     def test_label_edit_reload(self):

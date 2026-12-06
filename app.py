@@ -21,7 +21,7 @@ from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QFont, QKeySequ
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
-    QListWidget, QListWidgetItem, QPushButton, QProgressBar, QScrollArea, QSlider, QSplitter,
+    QListWidget, QListWidgetItem, QPushButton, QProgressBar, QScrollArea, QSizePolicy, QSlider, QSplitter,
     QStackedWidget, QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import core
@@ -103,16 +103,6 @@ def is_rtl(s):
     ar = sum(1 for c in s if "֐" <= c <= "ࣿ" or "יִ" <= c <= "ﻼ")
     la = sum(1 for c in s if c.isascii() and c.isalpha())
     return ar > la
-
-
-def rich(text, color=None):
-    """HTML paragraph with the right base direction (Qt honours <p dir/align>, not <div>)."""
-    if not text:
-        return ""
-    rtl = is_rtl(text)
-    return '<p dir="%s" align="%s" style="margin:0 0 2px 0;%s">%s</p>' % (
-        "rtl" if rtl else "ltr", "right" if rtl else "left", "color:%s;" % color if color else "",
-        _html.escape(text).replace("\n", "<br>"))
 
 
 def cell(text):
@@ -583,23 +573,16 @@ class MainWindow(QMainWindow):
         self.vmsg = QLabel()
         self.vmsg.setStyleSheet("color:%s" % GREY)
         self.vmsg.setWordWrap(True)
-        self.caption = QLabel()
-        self.caption.setTextFormat(Qt.TextFormat.RichText)
-        self.caption.setWordWrap(True)
-        self.caption.setMinimumHeight(48)
-        self.caption.setStyleSheet("font-size:15px;")
         vbox = QWidget()
         vl = QVBoxLayout(vbox)
         vl.setContentsMargins(0, 0, 0, 0)
         self.vl = vl
         vl.addWidget(self.ctrl_w)
         vl.addWidget(self.vmsg)
-        vl.addWidget(self.caption)
-        vl.addStretch(1)
 
         self.curlabel = QPlainTextEdit()
         self.curlabel.setReadOnly(True)
-        self.curlabel.setMinimumHeight(85)
+        self.curlabel.setMinimumHeight(58)
         self.curlabel.setStyleSheet("font-size:15px;")
         auto_dir(self.curlabel)
         self.curhead = QLabel()
@@ -618,12 +601,8 @@ class MainWindow(QMainWindow):
         cl = QVBoxLayout(cur)
         cl.addLayout(head)
         cl.addWidget(self.curlabel)
-        self.label_selection = QPushButton("Label selected text")
-        self.label_selection.setFocusPolicy(NOFOCUS)
-        self.label_selection.setEnabled(False)
-        self.label_selection.clicked.connect(self.select_text_scope)
-        self.curlabel.selectionChanged.connect(self.update_selection_button)
-        cl.addWidget(self.label_selection, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.curlabel.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.curlabel.customContextMenuRequested.connect(self.dialogue_menu)
 
         # Keep media, selected dialogue, and the line queue together.
         left = QWidget()
@@ -642,13 +621,15 @@ class MainWindow(QMainWindow):
         self.media_split.addWidget(vbox)
         self.media_split.addWidget(cur)
         self.media_split.addWidget(queue)
-        self.media_split.setStretchFactor(0, 3)
-        self.media_split.setStretchFactor(1, 2)
-        self.media_split.setStretchFactor(2, 3)
+        self.media_split.setStretchFactor(0, 0)
+        self.media_split.setStretchFactor(1, 0)
+        self.media_split.setStretchFactor(2, 1)
         self.context = QLabel()
         self.context.setObjectName("muted")
-        self.context.setWordWrap(True)
-        self.context.setMaximumHeight(64)
+        self.context.setTextFormat(Qt.TextFormat.PlainText)
+        self.context.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.context_parts = []
+        self.context.installEventFilter(self)
         ml.addWidget(self.context)
 
         # right: filters + list
@@ -890,7 +871,7 @@ class MainWindow(QMainWindow):
             return False
         self.player.positionChanged.connect(self.on_position)
         self.player.durationChanged.connect(lambda d: self.slider.setRange(0, d))
-        self.player.errorOccurred.connect(lambda e, msg: self.vmsg.setText("Video error: %s (continuing without video)" % msg))
+        self.player.errorOccurred.connect(lambda e, msg: self.show_video_message("Video error: " + msg))
         self.player.playbackStateChanged.connect(lambda s: self.btn_play.setText("Pause" if s == QMediaPlayer.PlaybackState.PlayingState else "Play"))
         self.vl.insertWidget(0, self.video, 1)
         return True
@@ -970,16 +951,15 @@ class MainWindow(QMainWindow):
             self.video.setVisible(has_v)
         self.ctrl_w.setVisible(has_v)
         self.line_play.setEnabled(has_v)
-        self.caption.setVisible(has_v)
-        self.media_split.widget(0).setMaximumHeight(16777215 if has_v else 60)
-        self.media_split.setSizes([300 if has_v else 55, 180, 260])
+        self.media_split.widget(0).setVisible(has_v or bool(c["movie"]))
+        self.media_split.setSizes([235, 105, 400])
         self.act_follow.setEnabled(has_v)
         if has_v:
-            self.vmsg.setText("")
+            self.show_video_message("")
         elif not c["movie"]:
-            self.vmsg.setText("No movie loaded – subtitles only (viewer / edit mode).")
+            self.show_video_message("")
         elif not HAS_MM:
-            self.vmsg.setText("Qt Multimedia not available (pip install PySide6) – subtitles only.")
+            self.show_video_message("Qt Multimedia not available – subtitles only.")
         self.rebuild_chars()
         self.update_stats()
         self.saved.setText("autosave → " + os.path.basename(P.path))
@@ -1139,15 +1119,9 @@ class MainWindow(QMainWindow):
         self.tree.setHeaderLabels(["#", "Time", "Language 1 (%s)" % self.P.cfg["lang1"] if self.P else "Language 1",
                                    "Language 2 (%s)" % self.P.cfg["lang2"] if self.P else "Language 2", "Labels"])
         self.render_cur()
-        self.render_caption(self.play_idx)
-
-    def texts_html(self, L, big=False):
-        a = rich(L["t1"]) if self.view != "b" else ""
-        b = rich(L["t2"], GREY if self.view == "both" else None) if self.view != "a" else ""
-        return a + b
-
-    def render_caption(self, i):
-        self.caption.setText(self.texts_html(self.P.lines[i]) if self.P and i >= 0 else "")
+    def show_video_message(self, message):
+        self.vmsg.setText(message)
+        self.vmsg.setVisible(bool(message))
 
     def render_cur(self):
         if not self.P or self.cur < 0:
@@ -1165,18 +1139,32 @@ class MainWindow(QMainWindow):
             style = cursor.blockFormat()
             rtl = is_rtl(block.text())
             style.setLayoutDirection(Qt.LayoutDirection.RightToLeft if rtl else Qt.LayoutDirection.LeftToRight)
-            style.setAlignment(Qt.AlignmentFlag.AlignRight if rtl else Qt.AlignmentFlag.AlignLeft)
+            alignment = Qt.AlignmentFlag.AlignRight if rtl else Qt.AlignmentFlag.AlignLeft
+            style.setAlignment(alignment | Qt.AlignmentFlag.AlignAbsolute)
             cursor.setBlockFormat(style)
             block = block.next()
-        self.update_selection_button()
         self.annotation_title.setText("Annotate line %d of %d" % (L["id"], len(self.P.lines)))
         context = []
         for idx, label in ((self.cur - 1, "Before"), (self.cur + 1, "After")):
             if 0 <= idx < len(self.P.lines):
                 neighbor = self.P.lines[idx]
                 text = neighbor["t2"] if self.view == "b" else neighbor["t1"]
-                context.append("<b>%s:</b> %s" % (label, _html.escape(text.replace("\n", " ")[:170])))
-        self.context.setText("<br>".join(context))
+                context.append("%s: \u2068%s\u2069" % (label, " ".join(text.split())))
+        self.context_parts = context
+        self.context.setToolTip(_html.escape(" · ".join(context)))
+        self.render_context()
+        self.context.setVisible(bool(context))
+
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "context", None) and event.type() == QEvent.Type.Resize:
+            self.render_context()
+        return super().eventFilter(watched, event)
+
+    def render_context(self):
+        self.context.setText("   |   ".join(
+            self.context.fontMetrics().elidedText(part, Qt.TextElideMode.ElideRight,
+                                                 max(0, self.context.width() // len(self.context_parts) - 16))
+            for part in self.context_parts))
 
     # ---- selection
     def first_todo(self):
@@ -1298,8 +1286,13 @@ class MainWindow(QMainWindow):
         b = len(encoded[:end].decode("utf-16-le", errors="ignore"))
         return (a, b) if text[a:b].strip() and (a, b) != (0, len(text)) else None
 
-    def update_selection_button(self):
-        self.label_selection.setEnabled(self.selected_offsets() is not None)
+    def dialogue_menu(self, position):
+        menu = self.curlabel.createStandardContextMenu()
+        if self.selected_offsets():
+            action = menu.addAction("Label selection")
+            action.triggered.connect(self.select_text_scope)
+        menu.exec(self.curlabel.viewport().mapToGlobal(position))
+        menu.deleteLater()
 
     def select_text_scope(self):
         bounds = self.selected_offsets()
@@ -1328,7 +1321,6 @@ class MainWindow(QMainWindow):
         self.scope_picker.blockSignals(False)
         self.scope_picker.setVisible(self.scope_picker.count() > 1)
         self.scope_picker.setEnabled(self.line_type.currentData() == "dialogue")
-        self.update_selection_button()
 
     def switch_scope(self, *_):
         self.set_scope(self.scope_picker.currentData())
@@ -1446,7 +1438,6 @@ class MainWindow(QMainWindow):
         self.update_card_styles()
         self.save_timer.start()
         self.scope_picker.setEnabled(self.line_type.currentData() == "dialogue")
-        self.update_selection_button()
 
     def on_card_changed(self, card):
         if self.loading or not self.P or self.cur < 0:
@@ -1529,7 +1520,6 @@ class MainWindow(QMainWindow):
             f = self.rows[i].font(1)
             f.setBold(True)
             self.rows[i].setFont(1, f)
-        self.render_caption(i)
         typing = isinstance(self.focusWidget(), (QLineEdit, QPlainTextEdit)) and self.focusWidget() not in (self.f_q,)
         playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         if i >= 0 and playing and self.act_follow.isChecked() and not typing and i != self.cur:
