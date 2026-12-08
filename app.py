@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QListWidget, QListWidgetItem, QPushButton, QProgressBar, QScrollArea, QSizePolicy, QSlider, QSplitter,
-    QStackedWidget, QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+    QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import core
 
@@ -84,9 +84,8 @@ def apply_theme():
             border: 0; border-bottom: 1px solid #cbd5e1; font-weight: 600; }
         QScrollArea { background: transparent; border: 0; }
         QScrollArea > QWidget > QWidget { background: transparent; }
-        QMenuBar, QMenu, QToolBar { background: #ffffff; color: #172b46; }
+        QMenuBar, QMenu { background: #ffffff; color: #172b46; }
         QMenu::item:selected, QMenuBar::item:selected { background: #dce9ff; color: #143e78; }
-        QToolBar { border-bottom: 1px solid #d3dce8; spacing: 8px; padding: 5px; }
         QToolButton { padding: 7px 10px; color: #172b46; }
         QToolButton:hover { background: #eaf1fc; }
         QToolTip { background: #172b46; color: #ffffff; border: 0; padding: 6px; }
@@ -543,7 +542,6 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._build_menu()
         self._build_shortcuts()
-        self._build_toolbar()
 
     # ---- UI construction
     def _build_ui(self):
@@ -750,16 +748,19 @@ class MainWindow(QMainWindow):
     def _build_menu(self):
         mb = self.menuBar()
         fm = mb.addMenu("&File")
-        a = fm.addAction("Open…")
-        a.setShortcut(QKeySequence.StandardKey.Open)
-        a.triggered.connect(self.open_dialog)
+        open_project = fm.addAction("Open project…")
+        open_project.setShortcut(QKeySequence.StandardKey.Open)
+        open_project.triggered.connect(self.open_dialog)
         fm.addAction("Import pre-annotations (JSON)…").triggered.connect(self.import_pre)
         fm.addAction("Compare two annotation files…").triggered.connect(self.compare_annotations)
         fm.addSeparator()
         self.act_all = QAction("Include unannotated lines in export", self, checkable=True)
         fm.addAction(self.act_all)
-        for f, lab in (("jsonl", "Export JSONL…"), ("json", "Export JSON…"), ("csv", "Export CSV…")):
-            fm.addAction(lab).triggered.connect(lambda _=False, f=f: self.export(f))
+        exports = {}
+        for fmt, label in (("jsonl", "Export JSONL…"), ("json", "Export JSON…"), ("csv", "Export CSV…")):
+            action = fm.addAction(label)
+            action.triggered.connect(lambda _=False, fmt=fmt: self.export(fmt))
+            exports[fmt] = action
         fm.addSeparator()
         fm.addAction("Quit").triggered.connect(self.close)
         vm = mb.addMenu("&View")
@@ -776,7 +777,16 @@ class MainWindow(QMainWindow):
         self.act_follow = QAction("Follow video", self, checkable=True)
         self.act_follow.setChecked(True)
         vm.addAction(self.act_follow)
-        mb.addMenu("&Help").addAction("Shortcuts").triggered.connect(self.show_help)
+        options = mb.addMenu("&Options")
+        options.addAction(open_project)
+        options.addAction("Create task template…", self.create_template)
+        options.addSeparator()
+        options.addAction(exports["jsonl"])
+        options.addAction(exports["csv"])
+        options.addSeparator()
+        options.addAction(self.act_follow)
+        shortcuts = options.addAction("Shortcuts", self.show_help)
+        mb.addMenu("&Help").addAction(shortcuts)
 
     def _build_shortcuts(self):
         self.single_shortcuts = []
@@ -803,21 +813,6 @@ class MainWindow(QMainWindow):
         typing = isinstance(new, (QLineEdit, QPlainTextEdit, QComboBox))
         for shortcut in self.single_shortcuts:
             shortcut.setEnabled(not typing)
-
-    def _build_toolbar(self):
-        bar = QToolBar("Project", self)
-        bar.setMovable(False)
-        self.addToolBar(bar)
-        bar.addAction("Open project…", self.open_dialog)
-        bar.addAction("Create task template…", self.create_template)
-        bar.addSeparator()
-        bar.addAction("Export JSONL…", lambda: self.export("jsonl"))
-        bar.addAction("Export CSV…", lambda: self.export("csv"))
-        space = QWidget()
-        space.setSizePolicy(space.sizePolicy().Policy.Expanding, space.sizePolicy().Policy.Preferred)
-        bar.addWidget(space)
-        bar.addAction(self.act_follow)
-        bar.addAction("Shortcuts", self.show_help)
 
     def create_template(self):
         dlg = TemplateDialog(self)
@@ -858,7 +853,7 @@ class MainWindow(QMainWindow):
             return self.player is not None
         try:
             self.video = QVideoWidget()
-            self.video.setMinimumHeight(120)
+            self.video.setMinimumHeight(96)
             self.player = QMediaPlayer(self)
             if QMediaDevices.audioOutputs():           # no sound device -> play silently
                 self.audio = QAudioOutput(self)
@@ -952,7 +947,7 @@ class MainWindow(QMainWindow):
         self.ctrl_w.setVisible(has_v)
         self.line_play.setEnabled(has_v)
         self.media_split.widget(0).setVisible(has_v or bool(c["movie"]))
-        self.media_split.setSizes([235, 105, 400])
+        self.media_split.setSizes([160, 105, 475])
         self.act_follow.setEnabled(has_v)
         if has_v:
             self.show_video_message("")

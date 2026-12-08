@@ -188,6 +188,26 @@ class Gui(unittest.TestCase):
         self.assertEqual([row[0] for row in dialog.rows], [1])
         dialog.close()
 
+    def test_review_differences_ignore_descriptions_and_rationale(self):
+        from comparison import ComparisonDialog
+        dialog = ComparisonDialog(self.make_window())
+        dialogue = {"id": 1, "line_type": "dialogue",
+                    "annotations": {"dialogue_sentiment": {"label": ["Negative"], "rationale": "A"}}}
+        same_class = {"id": 1, "review_flag": True, "review_comment": "Check wording",
+                      "annotations": {"dialogue_sentiment": {"label": "Negative", "rationale": "B"}}}
+        description = {"id": 2, "line_type": "description", "annotations": {}}
+        different_class = {"id": 3, "annotations": {"dialogue_sentiment": {"label": "Positive"}}}
+        dialog.files = [{1: dialogue, 2: description, 3: {**dialogue, "id": 3}},
+                        {1: same_class, 2: {**dialogue, "id": 2}, 3: different_class}]
+        dialog.refresh()
+        self.assertEqual([(row[0], row[1]) for row in dialog.rows], [(3, "Different")])
+        dialog.use_task[1].click()
+        exported = dialog.final_data()["records"]
+        self.assertEqual(exported[0]["annotations"]["dialogue_sentiment"]["rationale"], "A")
+        self.assertTrue(exported[0]["review_flag"])
+        self.assertEqual(exported[1]["line_type"], "dialogue")
+        dialog.close()
+
     def test_final_review_combines_choices_and_reopens_as_native_project(self):
         from comparison import ComparisonDialog, read_annotations
         w = self.make_window()

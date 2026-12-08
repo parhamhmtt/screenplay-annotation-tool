@@ -44,44 +44,39 @@ def read_annotations(path, metadata=None):
     return result
 
 
-def normalized_tasks(tasks):
-    def judgement(row):
+def task_classes(value):
+    rows = value if isinstance(value, list) else [value]
+    classes = set()
+    for row in rows:
         if not isinstance(row, dict):
-            return row
-        label = row.get("label")
-        labels = label if isinstance(label, list) else [label] if label else []
-        value = {**row, "label": sorted(labels, key=str)}
-        if not value.get("is_speaker"):
-            value.pop("is_speaker", None)
-        return value
-
-    return {key: sorted((judgement(row) for row in value), key=lambda row: json.dumps(row, sort_keys=True))
-            if isinstance(value, list) else judgement(value) for key, value in tasks.items()}
+            continue
+        labels = row.get("label")
+        labels = labels if isinstance(labels, list) else [labels]
+        character = str(row.get("character") or "").strip().casefold()
+        classes.update((character, label) for label in labels if isinstance(label, str) and label)
+    return classes
 
 
-def payload(record):
-    parts = record.get("parts", [])
-    if isinstance(parts, list) and all(isinstance(part, dict) and isinstance(part.get("annotations", {}), dict)
-                                       for part in parts):
-        parts = [{**p, "annotations": normalized_tasks(p.get("annotations", {}))} for p in parts]
-        parts.sort(key=lambda p: (str(p.get("start_char")), str(p.get("end_char"))))
-    return {"line_type": record.get("line_type", "dialogue"),
-            "annotations": normalized_tasks(record.get("annotations", {})),
-            "review_flag": record.get("review_flag", False),
-            "review_comment": record.get("review_comment", ""), "parts": parts}
+def cue_classes(record):
+    return {(scope[:2] if scope else None, task, character, label)
+            for scope, tasks in scopes(record).items() for task, value in tasks.items()
+            for character, label in task_classes(value)}
 
 
 def compare_rows(left, right):
     for lid in sorted(left.keys() | right.keys()):
         a, b = left.get(lid), right.get(lid)
-        if a is None:
+        a_classes, b_classes = cue_classes(a), cue_classes(b)
+        if has_description((a, b)) or a_classes == b_classes:
+            status = "Same"
+        elif a is None:
             status = "Only in B"
         elif b is None:
             status = "Only in A"
         elif a.get("uid") and b.get("uid") and a["uid"] != b["uid"]:
             status = "Different subtitle"
         else:
-            status = "Same" if payload(a) == payload(b) else "Different"
+            status = "Different"
         yield lid, status, a, b
 
 
@@ -89,19 +84,22 @@ TASK_NAMES = {task["id"]: task["name"] for task in core.DEFAULT_SCHEMA["tasks"]}
 
 
 def scopes(record):
-    if record is None:
+    if record is None or record.get("line_type") == "description":
         return {}
     return {None: record.get("annotations", {}),
             **{(part["start_char"], part["end_char"], part.get("text", "")): part.get("annotations", {})
                for part in record.get("parts", [])}}
 
 
+def has_description(sources):
+    return any(source and source.get("line_type") == "description" for source in sources)
+
+
 def incompatible(line):
     left, right = line
     if not left or not right:
         return False
-    if (left.get("uid") and right.get("uid") and left["uid"] != right["uid"]
-            or left.get("line_type", "dialogue") != right.get("line_type", "dialogue")):
+    if left.get("uid") and right.get("uid") and left["uid"] != right["uid"]:
         return True
     texts = [{scope[:2]: scope[2] for scope in scopes(record) if scope is not None} for record in line]
     return any(texts[0][bounds] != texts[1][bounds] for bounds in texts[0].keys() & texts[1].keys())
@@ -109,12 +107,17 @@ def incompatible(line):
 
 def finalize_line(lid, sources, choices, flags):
     whole_choice = choices.get((lid, None, None))
-    if incompatible(sources) and whole_choice is None:
-        raise ValueError("#%d needs a whole-dialogue choice because the subtitle or line type differs." % lid)
-    chosen = whole_choice if whole_choice is not None else (0 if sources[0] is not None else 1)
+    different_subtitle = incompatible(sources)
+    if (different_subtitle and whole_choice is None and not has_description(sources)
+            and cue_classes(sources[0]) != cue_classes(sources[1])):
+        raise ValueError("#%d needs a whole-dialogue choice because the subtitle differs." % lid)
+    chosen = whole_choice
+    if chosen is None:
+        chosen = next((side for side, source in enumerate(sources) if cue_classes(source)),
+                      0 if sources[0] is not None else 1)
     result = copy.deepcopy(sources[chosen])
     task_sets = [scopes(source) for source in sources]
-    if not incompatible(sources):
+    if not different_subtitle and result.get("line_type") != "description":
         merged = {}
         for scope in dict.fromkeys([*task_sets[0], *task_sets[1]]):
             pair = [source.get(scope, {}) for source in task_sets]
@@ -122,9 +125,10 @@ def finalize_line(lid, sources, choices, flags):
             for task in dict.fromkeys([*pair[0], *pair[1]]):
                 side = choices.get((lid, scope, task), whole_choice)
                 if side is None:
-                    if all(task in tasks for tasks in pair) and normalized_tasks(pair[0])[task] != normalized_tasks(pair[1])[task]:
+                    classes = [task_classes(tasks.get(task)) for tasks in pair]
+                    if all(classes) and classes[0] != classes[1]:
                         raise ValueError("#%d needs a choice for %s." % (lid, TASK_NAMES.get(task, task)))
-                    side = 0 if task in pair[0] else 1
+                    side = 0 if classes[0] or (not classes[1] and task in pair[0]) else 1
                 if task in pair[side]:
                     merged[scope][task] = copy.deepcopy(pair[side][task])
         result["annotations"] = merged.get(None, {})
@@ -287,7 +291,7 @@ class ComparisonDialog(QDialog):
                      (not self.differences.isChecked() or row[1] != "Same" or self.only_flagged.isChecked())
                      and (not self.only_flagged.isChecked() or row[0] in flagged)]
         different = sum(row[1] != "Same" for row in all_rows)
-        self.summary.setText("%d of %d dialogue numbers differ" % (different, len(all_rows)))
+        self.summary.setText("%d of %d dialogue numbers have different classes" % (different, len(all_rows)))
         self.lines.blockSignals(True)
         self.lines.clear()
         for lid, status, *_ in self.rows:
@@ -358,9 +362,9 @@ class ComparisonDialog(QDialog):
         if selected is not None:
             self.selection_status.setText("Selected · " + "AB"[selected])
         elif blocked:
-            self.selection_status.setText("Choose one whole dialogue to resolve the subtitle or line type difference.")
+            self.selection_status.setText("The subtitles differ. Choose a whole dialogue to use that version.")
         else:
-            self.selection_status.setText("Choose A or B where the same task differs. Matching and one-sided tasks are included automatically.")
+            self.selection_status.setText("Choose A or B where task classes differ. Matching and one-sided classes are included automatically.")
 
     def choose(self, side, whole=False):
         line = self.selected_line()
