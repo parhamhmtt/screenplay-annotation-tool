@@ -2,6 +2,10 @@
 
 A desktop application for annotating screenplay dialogue and subtitle lines for research datasets. The application supports task-based annotation, speaker selection, descriptions, and AI-generated pre-annotations that can be reviewed and corrected by human annotators.
 
+## Screenshot
+
+![Bilingual dialogue list and annotation controls in the Screenplay Annotation Tool](docs/interface.png)
+
 ## Features
 
 - **Subtitle-based annotation:** Open an SRT subtitle file to create or load an annotation project.
