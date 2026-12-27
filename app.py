@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QListWidget, QListWidgetItem, QPushButton, QProgressBar, QScrollArea, QSizePolicy, QSlider, QSplitter,
-    QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+    QStackedWidget, QStyle, QStyleOptionViewItem, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import core
 
@@ -77,7 +77,7 @@ def apply_theme():
         QTreeWidget, QListWidget { background: #ffffff; alternate-background-color: #f2f6fc;
             color: #172b46; border: 1px solid #cbd5e1; border-radius: 6px;
             selection-background-color: #dce9ff; selection-color: #143e78; }
-        QTreeWidget::item { padding: 7px 4px; }
+        QTreeWidget::item { padding: 5px 4px; }
         QListWidget::item { padding: 7px; border-bottom: 1px solid #e5eaf2; }
         QTreeWidget::item:selected, QListWidget::item:selected { background: #dce9ff; color: #143e78; }
         QHeaderView::section { background: #eaf0f8; color: #334966; padding: 7px 4px;
@@ -517,6 +517,71 @@ class OpenDialog(QDialog):
 
 
 # --------------------------------------------------------------------------- main window
+# Each class has a readable caption even without color. Mixed rows put negatives first.
+PREVIEW = {
+    "Negative": ("Negative", "#ffe0e4", "#a51432"),
+    "Positive": ("Positive", "#d4f5e6", "#086044"),
+    "Neutral": ("Neutral", "#e7edf5", "#40526c"),
+    "Genuine/Direct": ("Direct", "#e0edff", "#204e91"),
+    "Sarcasm/Irony": ("Sarcasm", "#eee3ff", "#64319a"),
+    "Taarof": ("Taarof", "#cef3f2", "#135c63"),
+    "Evasion/Deception": ("Evasion", "#ffe7c2", "#874311"),
+    "Non-Offensive": ("Clean", "#e7edf5", "#40526c"),
+    "Mild Insult": ("Mild insult", "#ffedc9", "#804100"),
+    "Severe Insult/Vulgarity": ("Severe", "#ffe0e4", "#a51432"),
+    "Threatening/Intimidating": ("Threat", "#ffe0e4", "#a51432"),
+    "Gaslighting/Manipulative": ("Manip.", "#eee3ff", "#64319a"),
+}
+HEADINGS = {"character_sentiment": "Character", "dialogue_sentiment": "Dialogue",
+            "pragmatic_intent": "Intent", "offensive_language": "Language"}
+
+
+MIXED = {
+    "Negative": "Neg", "Positive": "Pos", "Neutral": "Neu", "Genuine/Direct": "Dir",
+    "Sarcasm/Irony": "Sarc", "Evasion/Deception": "Ev", "Taarof": "Taar",
+    "Non-Offensive": "OK", "Mild Insult": "Mild", "Severe Insult/Vulgarity": "Sev",
+    "Threatening/Intimidating": "Thr", "Gaslighting/Manipulative": "Man",
+}
+
+
+class LabelPreview(QStyledItemDelegate):
+    """Paint visible cells only, including the selected row."""
+    def paint(self, painter, option, index):
+        values = index.data(Qt.ItemDataRole.UserRole)
+        if not values:
+            return super().paint(painter, option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        opt.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        painter.save()
+        painter.setClipRect(option.rect)
+        painter.setRenderHint(painter.RenderHint.Antialiasing)
+        font = QFont(option.font)
+        font.setWeight(QFont.Weight.DemiBold)
+        font.setPixelSize(max(10, option.fontMetrics.height() - (6 if len(values) > 1 else 5)))
+        painter.setFont(font)
+        box = option.rect.adjusted(2, 4, -2, -4)
+        width = box.width()
+        count = len(values)
+        for pos, value in enumerate(values):
+            rect = box.adjusted(width * pos // count, 0, width * (pos+1) // count - width, 0)
+            caption, bg, fg = PREVIEW.get(value, (value, "#e0edff", "#204e91"))
+            if count > 1:
+                caption = MIXED.get(value, caption)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(bg))
+            painter.drawRoundedRect(rect, 5, 5)
+            painter.setPen(QColor(fg))
+            text = painter.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideRight, max(0, rect.width()-3))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+        if index.data().startswith("⚠"):
+            painter.setBrush(QColor("#ad5400"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(box.right()-7, box.top(), 7, 7)
+        painter.restore()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -652,8 +717,8 @@ class MainWindow(QMainWindow):
             fl.addWidget(w, 1)
 
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(5)
-        self.tree.setHeaderLabels(["#", "Time", "Language 1", "Language 2", "Labels"])
+        self.preview = LabelPreview(self.tree)
+        self.tree.setHeaderLabels(["#", "Time", "Language 1", "Language 2"])
         self.tree.setRootIsDecorated(False)
         self.tree.setUniformRowHeights(True)
         self.tree.setAlternatingRowColors(True)
@@ -662,8 +727,8 @@ class MainWindow(QMainWindow):
         hd.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hd.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hd.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        hd.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        self.tree.setColumnWidth(4, 145)
+        hd.setStretchLastSection(False)
+        hd.setMinimumSectionSize(38)
         self.tree.currentItemChanged.connect(self.on_tree_current)
         ml.addLayout(fl)
         ml.addWidget(self.tree, 1)
@@ -924,6 +989,13 @@ class MainWindow(QMainWindow):
         # list
         self.tree.blockSignals(True)
         self.tree.clear()
+        self.tree.setColumnCount(4 + len(P.schema["tasks"]))
+        for col, task in enumerate(P.schema["tasks"], 4):
+            self.tree.setItemDelegateForColumn(col, self.preview)
+            self.tree.header().setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            heading = HEADINGS.get(task["id"], task["short"])
+            width = self.tree.fontMetrics().horizontalAdvance(heading) + 16
+            self.tree.setColumnWidth(col, max(74, min(140, width)))
         self.rows = []
         for i, L in enumerate(P.lines):
             it = QTreeWidgetItem([str(L["id"]), fmt(L["start"]), cell(L["t1"]), cell(L["t2"]), ""])
@@ -964,43 +1036,43 @@ class MainWindow(QMainWindow):
         self.apply_filters()
 
     # ---- list rows / filters
-    def chips(self, i):
-        L = self.P.lines[i]
-        if core.is_description(self.P, L["id"]):
-            return "Description", "Scene sound / narration - no annotation needed", None, False
-        tasks = self.P.items.get(L["id"], {}).get("tasks", {})
-        parts, tips, color, inc = [], [], None, False
-        for t in self.P.schema["tasks"]:
-            e = tasks.get(t["id"])
-            if core.entry_state(t, e) == "empty":
-                continue
-            for r in (e if t["per_character"] else [e]):
-                labs = r["label"] if isinstance(r["label"], list) else ([r["label"]] if r["label"] else ["?"])
-                bad = not r["label"] or (t["rationale"] == "required" and not r["rationale"].strip()) or (t["per_character"] and not r["character"].strip())
-                inc |= bad
-                who = (r.get("character", "") + ("🗣" if r.get("is_speaker") else "") + ": ") if r.get("character") else ""
-                parts.append(("⚠" if bad else "") + "%s·%s%s" % (t["short"], who, "/".join(labs)))
-                tips.append("%s – %s: %s%s" % (t["name"], who + "/".join(labs), r["rationale"] or "(no rationale)", "" if not bad else "   [incomplete]"))
-                if color is None and r["label"]:
-                    first = r["label"][0] if isinstance(r["label"], list) else r["label"]
-                    color = next((l["color"] for l in t["labels"] if l["value"] == first), None)
-        return "  ".join(parts), "\n".join(tips), color, inc
-
     def refresh_row(self, i):
-        txt, tip, color, inc = self.chips(i)
-        annotation = self.P.items.get(self.P.lines[i]["id"], {})
-        if annotation.get("parts"):
-            txt = "%d parts · %s" % (len(annotation["parts"]), txt)
-        if annotation.get("review_flag"):
-            txt = "Flagged · " + txt
-            tip = "Review: " + annotation.get("review_comment", "") + "\n" + tip
+        line_id = self.P.lines[i]["id"]
+        annotation = self.P.items.get(line_id, {})
         it = self.rows[i]
-        it.setText(4, txt)
-        it.setToolTip(4, tip)
-        desc = core.is_description(self.P, self.P.lines[i]["id"])
-        it.setForeground(4, QBrush(QColor("#6b7686" if desc else "#875000" if inc else "#334966")))
-        bg = QBrush(QColor("#fff3db")) if inc else QBrush()
-        for col in range(5):
+        desc = core.is_description(self.P, line_id)
+        sections = [("Whole dialogue", annotation.get("tasks", {}))]
+        for n, part in enumerate(sorted(annotation.get("parts", []), key=lambda x: x["start_char"]), 1):
+            sections.append((f'{n} · {part["text"]}', part["annotations"]))
+        flagged = annotation.get("review_flag")
+        it.setText(0, ("⚑ " if flagged else "") + str(line_id))
+        it.setToolTip(0, annotation.get("review_comment", ""))
+        incomplete = False
+        for col, task in enumerate(self.P.schema["tasks"], 4):
+            values, details = [], []
+            bad = False
+            for scope, tasks in sections:
+                entry = tasks.get(task["id"])
+                state = core.entry_state(task, entry)
+                if desc or state == "empty":
+                    continue
+                bad |= state == "incomplete"
+                for row in (entry if task["per_character"] else [entry]):
+                    labs = row["label"] if isinstance(row["label"], list) else [row["label"]]
+                    values.extend(v for v in labs if v and v not in values)
+                    who = row.get("character", "") + (" (speaker)" if row.get("is_speaker") else "")
+                    details.append(" · ".join(filter(None, (scope, who, " / ".join(labs), row["rationale"]))))
+            if "Negative" in values:
+                values.insert(0, values.pop(values.index("Negative")))
+            incomplete |= bad
+            status = "Scene" if desc and col == 4 else "" if desc else "—"
+            it.setText(col, ("⚠ " if bad else "") + (" / ".join(values) or status))
+            it.setTextAlignment(col, Qt.AlignmentFlag.AlignCenter)
+            it.setData(col, Qt.ItemDataRole.UserRole, values)
+            tip = [task["name"]] + details + (["Needs attention"] if bad else [])
+            it.setToolTip(col, "<qt>" + "<br>".join(map(_html.escape, tip)) + "</qt>")
+        bg = QBrush(QColor("#fff3db")) if incomplete else QBrush()
+        for col in range(self.tree.columnCount()):
             it.setBackground(col, bg)
 
     def on_task_filter(self, *_, apply=True):
@@ -1112,7 +1184,11 @@ class MainWindow(QMainWindow):
         self.tree.setColumnHidden(2, v == "b")
         self.tree.setColumnHidden(3, v == "a" or not self.P or not self.P.cfg["subs2"])
         self.tree.setHeaderLabels(["#", "Time", "Language 1 (%s)" % self.P.cfg["lang1"] if self.P else "Language 1",
-                                   "Language 2 (%s)" % self.P.cfg["lang2"] if self.P else "Language 2", "Labels"])
+                                   "Language 2 (%s)" % self.P.cfg["lang2"] if self.P else "Language 2"] +
+                                  [HEADINGS.get(t["id"], t["short"]) for t in self.P.schema["tasks"]])
+        for col, task in enumerate(self.P.schema["tasks"], 4):
+            self.tree.headerItem().setTextAlignment(col, Qt.AlignmentFlag.AlignCenter)
+            self.tree.headerItem().setToolTip(col, task["name"] + "\n" + task["description"])
         self.render_cur()
     def show_video_message(self, message):
         self.vmsg.setText(message)

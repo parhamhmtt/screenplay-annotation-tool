@@ -121,7 +121,7 @@ class Gui(unittest.TestCase):
             item = core.Project(cfg).items[1]
             self.assertEqual(item["tasks"][task]["rationale"], "Whole")
             self.assertEqual({p["text"]: p["annotations"][task]["rationale"] for p in item["parts"]},
-                             {"Second line": "Second", "دنیا": "Selection"})
+                             {"سلام 😀 دنیا": "Whole", "Second line": "Second", "دنیا": "Selection"})
             w.close()
 
     def test_flag_dialog_number_search_and_next_pending_description(self):
@@ -241,6 +241,23 @@ class Gui(unittest.TestCase):
         self.assertIn("B · Pragmatic Intent", final["review_comment"])
         dialog.close()
 
+    def test_label_preview_includes_parts_and_keeps_classes_separate(self):
+        w = self.make_window()
+        text = w.P.lines[0]["t1"]
+        task = "dialogue_sentiment"
+        w.P.set_annotation(1, {task: {"label": "Positive", "rationale": "relief"}},
+                           metadata={"review_flag": True, "parts": [
+                               {"start_char": 0, "end_char": len(text),
+                                "annotations": {task: {"label": "Negative", "rationale": "fear"}}}]})
+        w.refresh_row(0)
+        row = w.rows[0]
+        self.assertIn("⚑", row.text(0))
+        self.assertEqual(row.text(4), "—")
+        self.assertEqual(row.text(5), "Negative / Positive")
+        self.assertIn("fear", row.toolTip(5))
+        self.assertIn("relief", row.toolTip(5))
+        self.assertEqual(w.tree.headerItem().text(6), "Intent")
+
     def test_label_edit_reload(self):
         qa = QApplication.instance() or QApplication([])
         out = tempfile.mkdtemp()
@@ -259,12 +276,12 @@ class Gui(unittest.TestCase):
         t = data["items"]["1"]["tasks"]
         self.assertEqual(t["dialogue_sentiment"], {"label": ["Negative"], "rationale": "panic"})
         self.assertEqual(t["character_sentiment"][0]["character"], "Nader")
-        self.assertIn("DS·Negative", w.rows[0].text(4))
+        self.assertEqual(w.rows[0].text(5), "Negative")
         # incomplete: label without rationale
         w.pick(0) if False else None
         w.set_active(2); w.pick(0)                             # pragmatic intent -> Taarof, no rationale
         w.select_line(0)
-        self.assertIn("⚠", w.rows[2].text(4))
+        self.assertIn("⚠", w.rows[2].text(6))
         # edit existing: reopen line 0, change label, clear rationale
         w.cards[1].editor.btns[1].click()                       # clear the previous choice in the multi-label task
         w.cards[1].editor.btns[2].click()
