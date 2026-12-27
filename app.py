@@ -1325,6 +1325,16 @@ class MainWindow(QMainWindow):
         if self.dirty:
             self.rebuild_scopes()
             return
+        if bounds:
+            try:
+                if self.P.initialize_lines(self.P.lines[self.cur]["id"], bounds):
+                    self.update_last_edited_label()
+                    self.refresh_row(self.cur)
+                    self.update_stats()
+            except (ValueError, OSError) as error:
+                self.rebuild_scopes()
+                QMessageBox.warning(self, "Could not initialize lines", str(error))
+                return
         self.scope = bounds
         self.rebuild_scopes()
         item = self.P.items.get(self.P.lines[self.cur]["id"], {})

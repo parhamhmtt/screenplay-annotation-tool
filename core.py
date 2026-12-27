@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Core logic (no GUI): subtitle parsing, label schema, project storage, export. Standard library only."""
+from copy import deepcopy
 import csv
 import hashlib
 import html
@@ -69,7 +70,7 @@ DEFAULT_SCHEMA = {
 
 
 LINE_TYPES = ("dialogue", "description")   # "description" = scene sound / narration text, nothing to annotate
-ANNOTATION_FIELDS = ("review_flag", "review_comment", "parts")
+ANNOTATION_FIELDS = ("review_flag", "review_comment", "parts", "lines_initialized")
 
 
 def annotation_metadata(record):
@@ -409,8 +410,28 @@ class Project:
             if tasks:
                 clean.append({"start_char": a, "end_char": b, "text": text[a:b], "annotations": tasks})
         return {key: value for key, value in (
-            ("review_flag", flag), ("review_comment", comment.strip()), ("parts", clean)
+            ("review_flag", flag), ("review_comment", comment.strip()), ("parts", clean),
+            ("lines_initialized", metadata.get("lines_initialized") is True),
         ) if value}
+
+    def initialize_lines(self, line_id, bounds):
+        """Seed missing physical lines once, keeping manual selections and edits."""
+        item = self.items.get(line_id, {})
+        if not item.get("tasks") or item.get("lines_initialized") or item.get("line_type") == "description":
+            return False
+        ranges = dialogue_parts(self.lines[line_id - 1]["t1"])
+        if bounds not in ranges:
+            return False
+        metadata = annotation_metadata(item)
+        parts = list(metadata.get("parts", []))
+        saved = {(p["start_char"], p["end_char"]) for p in parts}
+        for start, end in ranges:
+            if (start, end) not in saved:
+                parts.append({"start_char": start, "end_char": end,
+                              "annotations": deepcopy(item["tasks"])})
+        metadata.update(parts=parts, lines_initialized=True)
+        self.set_annotation(line_id, item["tasks"], metadata=metadata)
+        return True
 
     def set_annotation(self, line_id, tasks, line_type="dialogue", edited_by=None, write=True, metadata=None):
         with self.lock:
